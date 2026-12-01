@@ -4,6 +4,7 @@ import mediapipe as mp
 import av
 import streamlit as st
 import threading
+import time
 import uuid
 
 from PIL import Image
@@ -35,25 +36,17 @@ st.write(
 
 
 # =====================================================
-# SESSION STATE
+# MONITORING CONTROLS
 # =====================================================
 
 if "processing_event" not in st.session_state:
+
     st.session_state.processing_event = threading.Event()
+
     st.session_state.processing_event.set()
 
-if "live_session_id" not in st.session_state:
-    st.session_state.live_session_id = uuid.uuid4().hex
-
-if "saved_predictions_count" not in st.session_state:
-    st.session_state.saved_predictions_count = 0
 
 processing_event = st.session_state.processing_event
-
-
-# =====================================================
-# MONITORING CONTROLS
-# =====================================================
 
 st.subheader("Monitoring Controls")
 
@@ -67,6 +60,7 @@ with col1:
             "⏸ Pause Monitoring",
             use_container_width=True
         ):
+
             processing_event.clear()
             st.rerun()
 
@@ -76,13 +70,16 @@ with col1:
             "▶ Resume Monitoring",
             use_container_width=True
         ):
+
             processing_event.set()
             st.rerun()
+
 
 with col2:
 
     if processing_event.is_set():
         st.success("Monitoring is active")
+
     else:
         st.warning("Monitoring is paused")
 
@@ -105,26 +102,28 @@ class VideoProcessor(VideoProcessorBase):
         )
 
         self.frame_count = 0
+
         self.predictions = []
 
+        # Run ResNet18 once every 8 frames.
         self.prediction_interval = 8
 
-        # Protect shared prediction data between threads.
-        self.prediction_lock = threading.Lock()
+        # Save a prediction once every 5 seconds per face.
+        self.database_save_interval = 5
 
-    def get_latest_predictions(self):
+        self.last_saved_at = {}
 
-        with self.prediction_lock:
-            return [
-                prediction.copy()
-                for prediction in self.predictions
-            ]
+        # Unique ID for this monitoring session.
+        self.session_id = uuid.uuid4().hex[:12]
 
     def recv(self, frame):
 
         image = frame.to_ndarray(format="bgr24")
 
-        # Pause expression processing.
+        # -------------------------------------------------
+        # PAUSE MONITORING
+        # -------------------------------------------------
+
         if not self.processing_event.is_set():
 
             cv2.putText(
@@ -155,6 +154,10 @@ class VideoProcessor(VideoProcessorBase):
         results = self.face_detector.process(rgb_image)
 
         current_faces = []
+
+        # -------------------------------------------------
+        # FACE DETECTION
+        # -------------------------------------------------
 
         if results.detections:
 
@@ -194,13 +197,18 @@ class VideoProcessor(VideoProcessorBase):
                     "y2": y2
                 })
 
-        # Clear predictions when no face is detected.
+        # -------------------------------------------------
+        # CLEAR OLD PREDICTIONS
+        # -------------------------------------------------
+
         if not current_faces:
 
-            with self.prediction_lock:
-                self.predictions = []
+            self.predictions = []
 
-        # Run ResNet18 periodically.
+        # -------------------------------------------------
+        # RESNET18 PREDICTION
+        # -------------------------------------------------
+
         elif self.frame_count % self.prediction_interval == 0:
 
             new_predictions = []
@@ -228,11 +236,60 @@ class VideoProcessor(VideoProcessorBase):
                         face_pil
                     )
 
-                    new_predictions.append({
+                    confidence = float(confidence)
+
+                    prediction = {
                         "face_number": face["face_number"],
                         "emotion": emotion,
-                        "confidence": float(confidence)
-                    })
+                        "confidence": confidence
+                    }
+
+                    new_predictions.append(prediction)
+
+                    # -------------------------------------
+                    # SAVE PREDICTION TO SQLITE
+                    # -------------------------------------
+
+                    now = time.monotonic()
+
+                    last_saved = self.last_saved_at.get(
+                        face["face_number"],
+                        0
+                    )
+
+                    if (
+                        now - last_saved
+                        >= self.database_save_interval
+                    ):
+
+                        try:
+
+                            save_analysis(
+                                emotion=emotion,
+                                confidence=confidence,
+                                input_type="Live Webcam",
+                                session_id=self.session_id,
+                                face_index=face["face_number"]
+                            )
+
+                            self.last_saved_at[
+                                face["face_number"]
+                            ] = now
+
+                            print(
+                                "Saved live prediction:",
+                                emotion,
+                                confidence,
+                                "Session:",
+                                self.session_id
+                            )
+
+                        except Exception as database_error:
+
+                            print(
+                                "Database saving error:",
+                                database_error
+                            )
 
                 except Exception as error:
 
@@ -241,18 +298,23 @@ class VideoProcessor(VideoProcessorBase):
                         error
                     )
 
-            with self.prediction_lock:
-                self.predictions = new_predictions
+                    new_predictions.append({
+                        "face_number": face["face_number"],
+                        "emotion": "Prediction error",
+                        "confidence": 0.0
+                    })
 
-        # Get a safe copy of predictions for display.
-        latest_predictions = self.get_latest_predictions()
+            self.predictions = new_predictions
+
+        # -------------------------------------------------
+        # DISPLAY PREDICTIONS
+        # -------------------------------------------------
 
         prediction_lookup = {
             prediction["face_number"]: prediction
-            for prediction in latest_predictions
+            for prediction in self.predictions
         }
 
-        # Draw bounding boxes and expression labels.
         for face in current_faces:
 
             x1 = face["x1"]
@@ -272,6 +334,7 @@ class VideoProcessor(VideoProcessorBase):
                 )
 
             else:
+
                 label = "Analysing..."
 
             cv2.rectangle(
@@ -292,6 +355,10 @@ class VideoProcessor(VideoProcessorBase):
                 2,
                 cv2.LINE_AA
             )
+
+        # -------------------------------------------------
+        # DISPLAY FACE COUNT
+        # -------------------------------------------------
 
         cv2.putText(
             image,
@@ -316,7 +383,7 @@ class VideoProcessor(VideoProcessorBase):
 
 st.subheader("Real-Time Expression Monitoring")
 
-ctx = webrtc_streamer(
+webrtc_streamer(
     key="aer_live_expression",
     video_processor_factory=lambda: VideoProcessor(
         processing_event
@@ -330,87 +397,18 @@ ctx = webrtc_streamer(
 
 
 # =====================================================
-# SAVE PREDICTIONS TO DATABASE
-# =====================================================
-
-st.divider()
-
-st.subheader("Save Analysis Results")
-
-st.write(
-    "Click the button below to save the latest "
-    "facial-expression predictions to your analysis history."
-)
-
-if st.button(
-    "💾 Save Current Predictions",
-    use_container_width=True
-):
-
-    processor = ctx.video_processor
-
-    if processor is None:
-
-        st.warning(
-            "Start the webcam and wait for a prediction first."
-        )
-
-    else:
-
-        predictions = processor.get_latest_predictions()
-
-        valid_predictions = [
-            prediction
-            for prediction in predictions
-            if prediction["emotion"] != "Prediction error"
-        ]
-
-        if not valid_predictions:
-
-            st.warning(
-                "No valid predictions are currently available. "
-                "Make sure your face is visible and try again."
-            )
-
-        else:
-
-            saved_count = 0
-
-            for prediction in valid_predictions:
-
-                save_analysis(
-                    emotion=prediction["emotion"],
-                    confidence=prediction["confidence"],
-                    input_type="Live Webcam",
-                    session_id=st.session_state.live_session_id,
-                    face_index=prediction["face_number"]
-                )
-
-                saved_count += 1
-
-            st.session_state.saved_predictions_count += saved_count
-
-            st.success(
-                f"Successfully saved {saved_count} "
-                f"prediction(s) to your database!"
-            )
-
-
-st.metric(
-    "Predictions saved during this session",
-    st.session_state.saved_predictions_count
-)
-
-
-# =====================================================
 # INFORMATION
 # =====================================================
 
 st.info(
     "Click Start to begin webcam monitoring. "
     "Use Pause and Resume to control expression processing. "
-    "Click Save Current Predictions to store results. "
     "Use Stop to end the webcam stream."
+)
+
+st.caption(
+    "Live predictions are saved to SQLite approximately "
+    "once every 5 seconds per detected face."
 )
 
 st.caption(

@@ -1,4 +1,6 @@
+import threading
 
+from live_monitor import render_live_monitor
 import cv2
 import numpy as np
 import streamlit as st
@@ -49,7 +51,12 @@ for key, value in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = value
 
+# Initialize live monitoring control.
+if "live_processing_event" not in st.session_state:
 
+    st.session_state.live_processing_event = threading.Event()
+
+    st.session_state.live_processing_event.set()
 # ============================================================
 # 3. CALLBACK FUNCTIONS
 # ============================================================
@@ -88,6 +95,7 @@ with st.sidebar:
         [
             "Home",
             "Emotion Analysis",
+            "Live Expression Monitoring",
             "Analysis History",
             "Analytics",
             "Accessibility & Appearance"
@@ -759,6 +767,15 @@ elif page == "Emotion Analysis":
                     "of a person's internal emotional state."
                 )
 
+# ============================================================
+# 11. LIVE EXPRESSION MONITORING PAGE
+# ============================================================
+
+elif page == "Live Expression Monitoring":
+
+    render_live_monitor(
+        st.session_state.live_processing_event
+    )
 
 # ============================================================
 # 11. ANALYSIS HISTORY PAGE

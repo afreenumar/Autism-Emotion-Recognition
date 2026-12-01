@@ -1,4 +1,3 @@
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -7,11 +6,7 @@ from torchvision import models, transforms
 from pathlib import Path
 
 
-# ============================================================
-# 1. EMOTION CLASSES
-# Must match the exact order used during model training
-# ============================================================
-
+# 1. Emotion classes
 EMOTION_CLASSES = [
     "Anger",
     "Fear",
@@ -22,29 +17,23 @@ EMOTION_CLASSES = [
 ]
 
 
-# ============================================================
-# 2. MODEL CHECKPOINT LOCATION
-# ============================================================
-
-MODEL_PATH = (
-    Path(__file__).parent
-    / "phase13_best_macro_f1.pth"
-)
-
-
-# ============================================================
-# 3. SELECT DEVICE
-# ============================================================
-
+# 2. Device
 DEVICE = torch.device(
     "cuda" if torch.cuda.is_available() else "cpu"
 )
 
 
-# ============================================================
-# 4. RECREATE RESNET18 ARCHITECTURE
-# ============================================================
+# 3. Federated model location
+BASE_DIR = Path(__file__).resolve().parent
 
+MODEL_PATH = (
+    BASE_DIR
+    / "models"
+    / "federated_resnet18_global.pth"
+)
+
+
+# 4. Create ResNet18
 model = models.resnet18(weights=None)
 
 model.fc = nn.Linear(
@@ -53,16 +42,11 @@ model.fc = nn.Linear(
 )
 
 
-# ============================================================
-# 5. LOAD TRAINED CHECKPOINT
-# ============================================================
-
+# 5. Load federated checkpoint
 if not MODEL_PATH.exists():
-
     raise FileNotFoundError(
-        f"Trained model checkpoint not found: {MODEL_PATH}"
+        f"Federated model not found: {MODEL_PATH}"
     )
-
 
 checkpoint = torch.load(
     MODEL_PATH,
@@ -70,72 +54,21 @@ checkpoint = torch.load(
     weights_only=False
 )
 
-
-# Support both raw state dictionaries and saved checkpoints
-if isinstance(checkpoint, dict):
-
-    if "model_state_dict" in checkpoint:
-
-        state_dict = checkpoint["model_state_dict"]
-
-    elif "state_dict" in checkpoint:
-
-        state_dict = checkpoint["state_dict"]
-
-    elif "model" in checkpoint and isinstance(
-        checkpoint["model"], dict
-    ):
-
-        state_dict = checkpoint["model"]
-
-    else:
-
-        # Check whether the checkpoint itself is a state dictionary
-        if all(
-            isinstance(value, torch.Tensor)
-            for value in checkpoint.values()
-        ):
-
-            state_dict = checkpoint
-
-        else:
-
-            raise ValueError(
-                "Could not identify model weights inside checkpoint. "
-                f"Available keys: {list(checkpoint.keys())}"
-            )
-
-else:
-
-    raise ValueError("Unexpected checkpoint format.")
-
-
-# Remove DataParallel prefix if present
-state_dict = {
-    key.replace("module.", "", 1): value
-    for key, value in state_dict.items()
-}
-
-
-model.load_state_dict(state_dict)
+model.load_state_dict(
+    checkpoint["model_state_dict"]
+)
 
 model = model.to(DEVICE)
 model.eval()
 
 
-print("ResNet18 model loaded successfully!")
-print("Checkpoint:", MODEL_PATH.name)
+print("Federated ResNet18 loaded successfully!")
+print("Model:", MODEL_PATH.name)
 print("Device:", DEVICE)
-print("Emotion classes:", EMOTION_CLASSES)
 
 
-# ============================================================
-# 6. IMAGE PREPROCESSING
-# Same resize and normalization as validation
-# ============================================================
-
+# 6. Image preprocessing
 inference_transform = transforms.Compose([
-
     transforms.Resize((48, 48)),
 
     transforms.ToTensor(),
@@ -144,28 +77,21 @@ inference_transform = transforms.Compose([
         mean=[0.485, 0.456, 0.406],
         std=[0.229, 0.224, 0.225]
     )
-
 ])
 
 
-# ============================================================
-# 7. EMOTION PREDICTION FUNCTION
-# ============================================================
-
+# 7. Emotion prediction
 def predict_emotion(face_image):
 
-    # Ensure image has 3 RGB channels
+    face_image = face_image.convert("L")
     face_image = face_image.convert("RGB")
 
-    # Apply preprocessing
     image_tensor = inference_transform(face_image)
 
-    # Add batch dimension
     image_tensor = image_tensor.unsqueeze(0)
 
     image_tensor = image_tensor.to(DEVICE)
 
-    # Predict emotion
     with torch.no_grad():
 
         outputs = model(image_tensor)
